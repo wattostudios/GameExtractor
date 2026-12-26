@@ -16,6 +16,9 @@ package org.watto.ge.plugin.archive;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 import org.watto.Settings;
 import org.watto.component.WSPluginException;
@@ -36,6 +39,7 @@ public class Plugin_SHOP extends ArchivePlugin {
 
   private static final int ARCHIVE_VERSION = 0x00010000;
   private static final int CONTAINER_VERSION_5 = 0x00050000;
+  private static final int MAGIC_MOVE = 0x4D4F5645; // "EVOM" on disc
   private static final int HEADER_SIZE = 1024;
   private static final int MAX_FREE_EXTENTS = 64;
   private static final int TABLE_CAPACITY_MULTIPLE = 128;
@@ -249,6 +253,10 @@ public class Plugin_SHOP extends ArchivePlugin {
       int freeSlotHead = fm.readInt();
 
       // 4 - Archive Type FourCC (POHS, GATS, KART, TOOB, EVOM)
+      boolean movie = fm.readInt() == MAGIC_MOVE;
+      long modified = path.lastModified();
+      List<Resource> frames = new ArrayList<>();
+
       // 4 - Creator Tag FourCC (DP5D, PF5D, TS5D, TR5D, EM5D)
       // 472 - Reserved
       // 512 - Free-Space Extent Table (only first freeExtentCount entries are valid; tail may be stale)
@@ -315,7 +323,8 @@ public class Plugin_SHOP extends ArchivePlugin {
         }
 
         long payloadOffset = pos + 8L;
-        String filename = Resource.generateFilename(realNumFiles);
+        String filename = Resource.generateFilename(slotId);
+        boolean movieFrame = false;
 
         if (length >= 8) {
           // 4 - Container Version (0x00050000 for typed v5 containers)
@@ -327,15 +336,30 @@ public class Plugin_SHOP extends ArchivePlugin {
           if (containerVersion == CONTAINER_VERSION_5 && isAsciiFourCC(typeBytes)) {
             String type = StringConverter.reverse(new String(typeBytes, StandardCharsets.US_ASCII));
             filename += "." + type;
+            movieFrame = movie && type.equals("STEP");
           }
           else if (typeBytes[0] == 0 && typeBytes[1] == 0 && typeBytes[2] == 0 && typeBytes[3] == 0) {
             filename += ".TEXT";
           }
         }
 
-        //path,name,offset,length,decompLength,exporter
-        resources[realNumFiles] = new Resource(path, filename, payloadOffset, length);
-        realNumFiles++;
+        if (movieFrame) {
+          // Preserve slot order even when GE sorts or filters the returned resources.
+          // A new keyframe starts an independent sequence. Leave malformed frames
+          // in the sequence so the viewer cannot silently skip a broken delta.
+          if (length >= 0x26) {
+            fm.seek(payloadOffset + 0x24);
+            if (fm.readShort() == 1) {
+              frames = new ArrayList<>();
+            }
+          }
+          Resource frame = new ShopMovieFrame(path, filename, payloadOffset, length, frames, arcSize, modified);
+          frames.add(frame);
+          resources[realNumFiles++] = frame;
+        }
+        else {
+          resources[realNumFiles++] = new Resource(path, filename, payloadOffset, length);
+        }
 
         TaskProgressManager.setValue(slotId);
       }
@@ -363,6 +387,19 @@ public class Plugin_SHOP extends ArchivePlugin {
     }
   }
 
+  /** The STEP sequence containing this resource, scoped to one read of an unchanged MOVE archive. */
+  public static List<Resource> getMovieFrames(Resource resource) {
+    if (!(resource instanceof ShopMovieFrame)) {
+      return null;
+    }
+    ShopMovieFrame frame = (ShopMovieFrame) resource;
+    File source = frame.getSource();
+    if (source.length() != frame.archiveSize || source.lastModified() != frame.archiveModified) {
+      return null;
+    }
+    return Collections.unmodifiableList(frame.frames);
+  }
+
   /**
   **********************************************************************************************
   If an archive doesn't have filenames stored in it, the scanner can come here to try to work out
@@ -383,4 +420,18 @@ public class Plugin_SHOP extends ArchivePlugin {
     return null;
   }
 
+}
+
+/** Keep frame order with the resources, independent of GE's currently selected archive. */
+final class ShopMovieFrame extends Resource {
+  final List<Resource> frames;
+  final long archiveSize;
+  final long archiveModified;
+
+  ShopMovieFrame(File path, String name, long offset, long length, List<Resource> frames, long archiveSize, long archiveModified) {
+    super(path, name, offset, length);
+    this.frames = frames;
+    this.archiveSize = archiveSize;
+    this.archiveModified = archiveModified;
+  }
 }

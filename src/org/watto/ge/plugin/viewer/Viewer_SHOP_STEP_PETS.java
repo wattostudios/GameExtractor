@@ -14,18 +14,31 @@
 
 package org.watto.ge.plugin.viewer;
 
+import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
+import org.watto.SingletonManager;
 import org.watto.component.PreviewPanel;
 import org.watto.component.PreviewPanel_Image;
 import org.watto.datatype.Archive;
 import org.watto.datatype.ImageResource;
+import org.watto.datatype.Resource;
 import org.watto.ge.helper.FieldValidator;
 import org.watto.ge.plugin.AllFilesPlugin;
 import org.watto.ge.plugin.ArchivePlugin;
 import org.watto.ge.plugin.ViewerPlugin;
 import org.watto.ge.plugin.archive.Plugin_SHOP;
 import org.watto.io.FileManipulator;
+import org.watto.io.buffer.ExporterByteBuffer;
+import org.watto.io.buffer.FileBuffer;
 import org.watto.io.converter.IntConverter;
 
 /**
@@ -41,6 +54,15 @@ public class Viewer_SHOP_STEP_PETS extends ViewerPlugin {
   private static final int PALETTE_BYTES = 1024;
   private static final long MAX_PIXELS = 16L * 1024L * 1024L;
   private static final long MAX_STREAM_BYTES = 64L * 1024L * 1024L;
+
+  // Keep one recent indexed frame for sequential reads and sparse checkpoints for seeks.
+  // The identity of the first Resource changes on every archive read and at each keyframe.
+  private static final int CHECKPOINT_BYTES = 16 * 1024 * 1024;
+  private final TreeMap<Integer, byte[]> checkpoints = new TreeMap<>();
+  private WeakReference<Resource> cachedKey = new WeakReference<>(null);
+  private int cachedWidth, cachedHeight;
+  private int lastIndex = -1;
+  private byte[] lastCanvas;
 
   /**
   **********************************************************************************************
@@ -140,7 +162,8 @@ public class Viewer_SHOP_STEP_PETS extends ViewerPlugin {
       short height = fm.readShort();
       // 2 - Image Width (positive and even)
       short width = fm.readShort();
-      if (height <= 0 || width <= 0 || (width & 1) != 0) {
+      int flag = fm.readShort();
+      if (height <= 0 || width <= 0 || (width & 1) != 0 || (flag != 0 && flag != 1)) {
         return 0;
       }
 
@@ -194,58 +217,19 @@ public class Viewer_SHOP_STEP_PETS extends ViewerPlugin {
         return null;
       }
 
-      // 4 - Container Version (0x00050000)
-      int version = fm.readInt();
-      if (version != CONTAINER_VERSION_5) {
-        return null;
-      }
-
-      // 4 - Magic (0x53544550 LE = "PETS")
-      int magic = fm.readInt();
-      if (magic != MAGIC_STEP) {
-        return null;
-      }
-
-      // 16 - Reserved
-      fm.skip(16);
-
-      // 4 - Stream End Offset (relative to start of STEP payload)
-      long streamEndOffset = IntConverter.unsign(fm.readInt());
-      if (streamEndOffset < HEADER_SIZE || streamEndOffset > remaining) {
-        return null;
-      }
-
-      // 4 - Reserved
-      fm.skip(4);
-
-      // 2 - Image Height (height precedes width)
-      int height = fm.readShort();
-      FieldValidator.checkHeight(height);
-
-      // 2 - Image Width (must be positive and even)
-      int width = fm.readShort();
-      FieldValidator.checkWidth(width);
-      if ((width & 1) != 0) {
-        return null;
-      }
-
-      // 2 - Is Keyframe (1 = intra-frame, 0 = inter-frame delta)
-      // 2 - Auxiliary Entry Count
-      fm.skip(4);
-
-      // 4-byte-aligned row stride and allocation bounds checks
+      ByteBuffer header = ByteBuffer.wrap(fm.readBytes(40)).order(ByteOrder.LITTLE_ENDIAN);
+      int height = header.getShort(0x20);
+      int width = header.getShort(0x22);
+      int flag = header.getShort(0x24);
       int stride = (width + 3) & ~3;
-      long bufLenLong = (long) stride * (long) height;
-      long numPixelsLong = (long) width * (long) height;
-      if (bufLenLong <= 0 || bufLenLong > MAX_PIXELS || numPixelsLong <= 0 || numPixelsLong > MAX_PIXELS) {
+      if (height <= 0 || width <= 0 || (width & 1) != 0 || (long) stride * height > MAX_PIXELS
+          || (flag != 0 && flag != 1)) {
         return null;
       }
-
-      long streamLenLong = streamEndOffset - HEADER_SIZE;
-      if (streamLenLong < height || streamLenLong > MAX_STREAM_BYTES) {
+      int streamLen = streamLength(header, remaining, width, height, flag);
+      if (streamLen < 0) {
         return null;
       }
-      int streamLen = (int) streamLenLong;
 
       // 1024 - 256-entry BGRA palette (STEP images are 100% opaque; byte 3 is ignored)
       byte[] paletteBytes = fm.readBytes(PALETTE_BYTES);
@@ -261,13 +245,22 @@ public class Viewer_SHOP_STEP_PETS extends ViewerPlugin {
       // Compressed pixel stream [0x428 .. streamEndOffset)
       byte[] stream = fm.readBytes(streamLen);
 
-      byte[] buf = new byte[(int) bufLenLong];
-      if (!decodeIndices(stream, streamLen, width, height, stride, buf)) {
-        return null;
+      byte[] buf;
+      if (flag == 1) {
+        buf = new byte[stride * height];
+        if (!decodeIndices(stream, streamLen, width, height, stride, buf)) {
+          return null;
+        }
+      }
+      else {
+        buf = readMovieFrame(fm, header, paletteBytes, stream, width, height, stride);
+        if (buf == null) {
+          return null; // A detached delta has no reliable starting canvas.
+        }
       }
 
-      // Convert strided 8-bit indexed buffer to tightly-packed ARGB pixels
-      int[] pixels = new int[(int) numPixelsLong];
+      // Apply only the requested frame's palette, including to retained indices.
+      int[] pixels = new int[width * height];
       int outPos = 0;
       int inRow = 0;
       for (int y = 0; y < height; y++, inRow += stride) {
@@ -287,6 +280,134 @@ public class Viewer_SHOP_STEP_PETS extends ViewerPlugin {
       logError(t);
       return null;
     }
+  }
+
+  /** Validate every replayed frame against the requested geometry and its own payload bounds. */
+  private static int streamLength(ByteBuffer header, long length, int width, int height, int flag) {
+    long end = IntConverter.unsign(header.getInt(0x18));
+    if (header.getInt(0) != CONTAINER_VERSION_5 || header.getInt(4) != MAGIC_STEP
+        || header.getShort(0x20) != height || header.getShort(0x22) != width || header.getShort(0x24) != flag
+        || end > length || end - HEADER_SIZE < height || end - HEADER_SIZE > MAX_STREAM_BYTES) {
+      return -1;
+    }
+    return (int) (end - HEADER_SIZE);
+  }
+
+  /** GE supplies the resource separately from the thumbnail buffer or extracted preview file. */
+  private static Resource currentFrame(FileManipulator fm) {
+    Object current = SingletonManager.get("CurrentResource");
+    if (!(current instanceof Resource)) {
+      return null;
+    }
+    Resource frame = (Resource) current;
+    File file = fm.getFile();
+    if (fm.getBuffer() instanceof FileBuffer) {
+      if (!file.equals(frame.getExportedPath())) {
+        return null;
+      }
+    }
+    else if (!(fm.getBuffer() instanceof ExporterByteBuffer) || (file != null && !file.equals(new File(frame.getName())))) {
+      return null;
+    }
+    File archive = Archive.getBasePath();
+    Resource[] active = Archive.getResources();
+    if ((archive != null && !archive.equals(frame.getSource())) || frame.getLength() != fm.getLength()
+        || (active.length > 0 && !Arrays.asList(active).contains(frame))) {
+      return null;
+    }
+    return frame;
+  }
+
+  private static boolean matches(RandomAccessFile file, byte[] expected) throws IOException {
+    byte[] block = new byte[Math.min(expected.length, 8192)];
+    for (int offset = 0; offset < expected.length; offset += block.length) {
+      int length = Math.min(expected.length - offset, block.length);
+      file.readFully(block, 0, length);
+      for (int i = 0; i < length; i++) {
+        if (block[i] != expected[offset + i]) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /** Replay in slot order without using GE's shared exporter while it is serving this thumbnail. */
+  private synchronized byte[] readMovieFrame(FileManipulator fm, ByteBuffer target, byte[] palette, byte[] stream,
+      int width, int height, int stride) throws IOException {
+    Resource frame = currentFrame(fm);
+    List<Resource> frames = Plugin_SHOP.getMovieFrames(frame);
+    if (frames == null) {
+      return null;
+    }
+    int index = frames.indexOf(frame);
+    if (index <= 0) {
+      return null;
+    }
+
+    Resource key = frames.get(0);
+    if (cachedKey.get() != key || cachedWidth != width || cachedHeight != height) {
+      checkpoints.clear();
+      lastIndex = -1;
+      lastCanvas = null;
+      cachedKey = new WeakReference<>(key);
+      cachedWidth = width;
+      cachedHeight = height;
+    }
+
+    int capacity = Math.min(64, CHECKPOINT_BYTES / (stride * height));
+    int interval = 1 + (frames.size() - 1) / capacity;
+    Map.Entry<Integer, byte[]> checkpoint = checkpoints.lowerEntry(index);
+    int start = 0;
+    byte[] canvas = null;
+    if (checkpoint != null) {
+      start = checkpoint.getKey() + 1;
+      canvas = checkpoint.getValue();
+    }
+    if (lastIndex >= start && lastIndex < index) {
+      start = lastIndex + 1;
+      canvas = lastCanvas;
+    }
+    // Never mutate a cached canvas, even if a later delta turns out to be malformed.
+    canvas = canvas == null ? new byte[stride * height] : canvas.clone();
+
+    try (RandomAccessFile source = new RandomAccessFile(frame.getSource(), "r")) {
+      ByteBuffer header = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+      for (int i = start; i <= index; i++) {
+        Resource part = frames.get(i);
+        if (part.getLength() < HEADER_SIZE) {
+          return null;
+        }
+        source.seek(part.getOffset());
+        source.readFully(header.array());
+        int length = streamLength(header, part.getLength(), width, height, i == 0 ? 1 : 0);
+        if (length < 0) {
+          return null;
+        }
+        byte[] data;
+        if (i == index) {
+          // A stale CurrentResource must not seed an unrelated thumbnail or export.
+          if (!header.equals(target) || !matches(source, palette) || !matches(source, stream)) {
+            return null;
+          }
+          data = stream;
+        }
+        else {
+          source.seek(part.getOffset() + HEADER_SIZE);
+          data = new byte[length];
+          source.readFully(data);
+        }
+        if (!decodeIndices(data, length, width, height, stride, canvas)) {
+          return null;
+        }
+        if (i % interval == 0) {
+          checkpoints.put(i, canvas.clone());
+        }
+      }
+    }
+    lastIndex = index;
+    lastCanvas = canvas;
+    return canvas;
   }
 
   /**

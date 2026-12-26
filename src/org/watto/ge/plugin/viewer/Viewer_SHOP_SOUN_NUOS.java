@@ -179,7 +179,10 @@ public class Viewer_SHOP_SOUN_NUOS extends ViewerPlugin {
   **********************************************************************************************
   Decodes a complete SOUN ("NUOS") payload into a standard 44-byte-header WAV file containing
   native-sample-rate 16-bit signed little-endian mono PCM audio.
-  Returns null on malformed, truncated, corrupt, or unsupported input.
+  Returns null for unsupported sample rates, invalid block bounds or undecodable audio.
+  The redundant native byte counts at 0x20 and 0x24 are advisory for preview. Derive sample
+  counts from the rate and block count, and bound reads by the offset table. In particular,
+  an 8-bit source block expands to twice its native byte count in the 16-bit WAV output.
   **********************************************************************************************
   **/
   public static byte[] decodeToWav(byte[] data) {
